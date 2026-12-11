@@ -1,0 +1,83 @@
+name: release LDDC
+
+# 推送 v* 标签时构建全平台发行包并创建 GitHub Release
+# 手动触发(workflow_dispatch)只构建产物, 不会创建 Release
+on:
+    push:
+        tags:
+            - "v*"
+    workflow_dispatch:
+
+permissions:
+    contents: write
+
+concurrency:
+    group: release-${{ github.ref }}
+    # 重新打标签时取消旧运行, 避免旧的卡住任务一直占着并发组
+    cancel-in-progress: true
+
+jobs:
+    build:
+        name: Build
+        permissions:
+            contents: read
+        uses: ./.github/workflows/build.yml
+
+    publish:
+        name: Publish release
+        needs: build
+        if: startsWith(github.ref, 'refs/tags/v')
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Check tag matches LDDC/common/version.py
+              shell: bash
+              run: |
+                file_version=$(grep -oE '__version__ = "v[^"]+"' LDDC/common/version.py | head -n1 | sed -E 's/.*"v([^"]+)"/\1/')
+                tag_version="${GITHUB_REF_NAME#v}"
+                if [ -z "$file_version" ]; then
+                    echo "::error::无法从 LDDC/common/version.py 读取版本号"
+                    exit 1
+                fi
+                if [ "$file_version" != "$tag_version" ]; then
+                    echo "::error::标签 $GITHUB_REF_NAME 与 version.py 中的 v$file_version 不一致, 请先更新版本号再打标签"
+                    exit 1
+                fi
+                echo "版本校验通过: $GITHUB_REF_NAME"
+
+            - name: Download build artifacts
+              uses: actions/download-artifact@v4
+              with:
+                  path: artifacts
+                  pattern: "* artifacts"
+                  merge-multiple: true
+
+            - name: Collect release assets
+              shell: bash
+              run: |
+                mkdir -p release
+                find artifacts -type f -exec cp -v {} release/ \;
+                count=$(find release -type f | wc -l)
+                echo "共 $count 个发行文件"
+                ls -lh release
+                if [ "$count" -eq 0 ]; then
+                    echo "::error::没有找到任何构建产物"
+                    exit 1
+                fi
+
+            - name: Publish GitHub Release
+              shell: bash
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+              run: |
+                if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+                    echo "Release 已存在, 覆盖上传产物"
+                    gh release upload "$GITHUB_REF_NAME" release/* --clobber
+                    # 删除标签会把已有 Release 转为 draft, 这里确保它是正式发布状态
+                    gh release edit "$GITHUB_REF_NAME" --draft=false
+                else
+                    gh release create "$GITHUB_REF_NAME" release/* \
+                        --title "LDDC $GITHUB_REF_NAME" \
+                        --generate-notes
+                fi
